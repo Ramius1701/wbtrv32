@@ -3,8 +3,8 @@
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
-#include <vector>
 
 #include "ErrorCode.h"
 #include "OpenMode.h"
@@ -14,35 +14,30 @@
 #include "Text.h"
 
 namespace btrieve {
-// Where a Btrieve file's data lives once converted. NAME.DAT keeps the NAME.db
-// it always had (and NAME.db names itself); any other extension gets
-// NAME.EXT.db, so files that differ only in extension (a .MST master copy
-// beside its .DAT, say) never share one database.
-std::filesystem::path sqlPathFor(const std::filesystem::path &btrieveFile,
-                                 const std::wstring &sqlExtension);
-
-// Moves a .db (and its -wal/-shm, which may hold committed data) aside as
-// .db.bak instead of deleting it, replacing any previous backup. Returns false
-// if the .db couldn't be moved (e.g. it's open elsewhere), leaving it as it
-// was. backupName receives the backup's file name.
-bool backupDatabase(const std::filesystem::path &dbPath,
-                    std::string &backupName);
+// Where the original Btrieve file is backed up when converted in place:
+// <filename>.<ext>.btrieve (e.g. USERS.DAT -> USERS.DAT.btrieve).
+std::filesystem::path backupPathFor(const std::filesystem::path &btrieveFile);
 
 // Implements the Btrieve Driver functionality, e.g. querying and iterating
 // through records.
 class BtrieveDriver {
  public:
-  // With trackSourceFile_, a converted Btrieve file is replaced by a marker
-  // for its database (see markerMagic()). Turn it off when something else
-  // keeps writing the .DAT, as stock Btrieve does under the parity shim.
-  BtrieveDriver(std::unique_ptr<SqlDatabase> sqlDatabase_,
-                bool trackSourceFile_ = true)
-      : sqlDatabase(std::move(sqlDatabase_)),
-        trackSourceFile(trackSourceFile_) {}
+  struct ConversionInfo {
+    std::filesystem::path backupPath;
+    unsigned int recordCount = 0;
+    std::string warning;
+  };
+
+  explicit BtrieveDriver(std::unique_ptr<SqlDatabase> sqlDatabase_)
+      : sqlDatabase(std::move(sqlDatabase_)) {}
 
   BtrieveDriver(BtrieveDriver &&driver)
       : sqlDatabase(std::move(driver.sqlDatabase)),
-        trackSourceFile(driver.trackSourceFile) {}
+        previousQuery(std::move(driver.previousQuery)),
+        openedFilename(std::move(driver.openedFilename)),
+        lastConversion(std::move(driver.lastConversion)),
+        lastUpgrade(std::move(driver.lastUpgrade)),
+        activeCursor(std::move(driver.activeCursor)) {}
 
   ~BtrieveDriver();
 
@@ -112,6 +107,17 @@ class BtrieveDriver {
 
   std::basic_string<wchar_t> getOpenedFilename() { return openedFilename; }
 
+  // Set by open() when an existing Btrieve file was converted in place.
+  // What the last open() did to bring a database converted by this fork's 1.x
+  // builds (a marker file beside its .db) into place, if it did anything.
+  const std::optional<std::string> &getLastUpgrade() const {
+    return lastUpgrade;
+  }
+
+  const std::optional<ConversionInfo> &getLastConversion() const {
+    return lastConversion;
+  }
+
   std::optional<OwnerInfo> getOwner() { return sqlDatabase->getOwner(); }
 
   void setOwner(const std::optional<OwnerInfo> &owner) {
@@ -124,26 +130,6 @@ class BtrieveDriver {
     previousQuery.reset();
     return sqlDatabase->abortUserTransaction();
   }
-
-  // Once a Btrieve file's data is in its database, the file itself is replaced
-  // by a small marker naming that database and its id (the original is kept in
-  // a wbtrv32-originals folder beside it). Applications that rename, copy or
-  // delete the file then rename, copy or delete exactly that data, and a real
-  // Btrieve file put back in its place is recognised as new data.
-  static const char *markerMagic() { return "WBTRV32 DATA FILE"; }
-  struct Marker {
-    std::string database;  // file name of the database, beside the marker
-    std::string id;
-  };
-  static std::string newDatabaseId();
-  static bool writeMarker(const std::filesystem::path &markerFile,
-                          const std::filesystem::path &database,
-                          const std::string &id);
-
-  // Things worth telling the sysop about from the last open(): a conversion
-  // that didn't add up, a .DAT that changed or vanished since it was
-  // converted, and where the previous .db was kept.
-  const std::vector<std::string> &getNotices() const { return notices; }
 
   // Btrieve keeps a position, current record and key path per open handle,
   // not per file. Handles on the same file share one driver, so each handle
@@ -176,21 +162,16 @@ class BtrieveDriver {
   }
 
  private:
-  BtrieveError openDatabase(const std::filesystem::path &database,
-                            OpenMode openMode);
-  bool takeOver(const std::filesystem::path &file,
-                const std::filesystem::path &database);
-  BtrieveError followMarker(const std::filesystem::path &file,
-                            const Marker &marker,
-                            const std::filesystem::path &database,
-                            bool databaseExists);
+  // Brings a 1.x marker's database into place over the marker.
+  BtrieveError upgradeMarker(const std::filesystem::path &file);
+
+  BtrieveError convertInPlace(const wchar_t *fileName, OpenMode openMode);
 
   std::unique_ptr<SqlDatabase> sqlDatabase;
-  bool trackSourceFile;
   std::unique_ptr<Query> previousQuery;
   std::basic_string<wchar_t> openedFilename;
-  std::vector<std::string> notices;
-  std::filesystem::path databasePath;  // set when the database is opened
+  std::optional<ConversionInfo> lastConversion;
+  std::optional<std::string> lastUpgrade;
   // Not owned: each handle owns its Cursor, which may be closed at any time.
   std::weak_ptr<Cursor> activeCursor;
 };

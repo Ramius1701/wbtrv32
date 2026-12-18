@@ -29,6 +29,53 @@ The DLL lands in `bin\wbtrv32\Win32\Release\wbtrv32.dll`.
 
 ---
 
+## 2026-12-19: upstream 2.0.0 merged; in-place conversion adopted
+
+Merged `origin/main` (PRs #61 and #62, by paladine, 15 Dec) into `main`.
+2.0.0 converts each Btrieve file **in place**: `NAME.DAT` itself becomes the
+SQLite database, and the original is kept as `NAME.DAT.btrieve`. A file that
+starts with the SQLite header is opened directly, and `Create` writes SQLite
+straight to the requested name.
+
+**This fork's markers are retired.** In-place gives the same results as the
+markers, because the data is the file: a renamed or copied file takes its
+data along, a deleted file returns 12, a real Btrieve file put back is
+converted fresh, and copy-then-rename (`NAME.D$$`) keeps the recovered data.
+What was lost: a deleted file's data is gone (the markers kept a `.db.bak`),
+and an application's plain file copy can miss writes still in the `-wal` file.
+
+**Kept from this fork:** the transaction engine (your `SqliteTransaction.h`
+savepoints, and End/Abort on every file returning 36 if any fails), with files
+joining on their first write.
+
+**Added: an automatic upgrade from the markers.** When `open()` finds a 1.x
+marker (`WBTRV32 DATA FILE`), it brings that marker's database into place:
+
+- **Usual case, or a renamed marker:** the `.db` moves over the marker,
+  together with its `-wal` and `-shm` files.
+- **A marker copied before it was opened** (its database still belongs to
+  another live marker): it gets its own snapshot copy (SQLite backup API),
+  and the owner keeps the original.
+- **Database missing:** Open returns 12. **Database id doesn't match:**
+  nothing is touched, and Open returns an I/O error.
+- Each upgrade logs a warning line to `wbtrv32.log`.
+- `wbtrv32-originals/` is left alone. The leftover `dat_source_t` and
+  `db_identity_t` tables in upgraded files are harmless.
+
+**Tests:** five new ones cover the upgrade: `MarkerIsUpgradedInPlace`,
+`RenamedMarkerIsUpgradedInPlace`, `CopiedMarkerGetsItsOwnCopy`,
+`MarkerWithoutItsDatabaseIsMissing` and `MarkerForAnotherDatabaseIsLeftAlone`.
+The old marker tests are gone. Your `CopyThenRenameOverOriginalKeepsTheCopiedData`
+and `TransactionsCoverEveryOpenFile` still pass. 402 of 402 pass (Release,
+x86).
+
+**Live board:** not changed, still on 1.1.1 with markers. Deploying 2.0.0
+will upgrade each file on its first open. Back up the whole board folder
+first: the upgrade moves each `.db` over its `.DAT`, and 1.1.1 can't read the
+result.
+
+---
+
 ## 2026-11-25: upstream PR #60 merged
 
 Merged `origin/main` (one commit, `1d2896f`) into `main` as `4156c6d`, with no

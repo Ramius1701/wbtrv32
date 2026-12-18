@@ -1,6 +1,7 @@
 #include "SqliteDatabase.h"
 
 #include <atomic>
+#include <filesystem>
 #include <sstream>
 
 #include "BindableValue.h"
@@ -383,18 +384,24 @@ void SqliteDatabase::loadSqliteKeys() {
   }
 }
 
-#ifdef WIN32
-#define unlink _unlink
-#endif
-
 std::unique_ptr<RecordLoader> SqliteDatabase::create(
     const wchar_t *fileName, const BtrieveDatabase &database) {
   sqlite3 *db;
   int flags = SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_READWRITE | openFlags;
 
-  // remove the file if is exists since we're creating it anew
+  // remove the file (and any leftover WAL sidecars) if it exists since we're
+  // creating it anew
   if (fileName != nullptr) {
-    unlink(toStdString(fileName).c_str());
+    if ((openFlags & SQLITE_OPEN_MEMORY) == 0) {
+      const std::filesystem::path target(fileName);
+      std::error_code ec;
+      std::filesystem::remove(target, ec);
+      for (const wchar_t *suffix : {L"-wal", L"-shm"}) {
+        std::filesystem::path sidecar = target;
+        sidecar += suffix;
+        std::filesystem::remove(sidecar, ec);
+      }
+    }
     flags |= SQLITE_OPEN_CREATE;
   } else {
     flags |= SQLITE_OPEN_MEMORY;
@@ -594,55 +601,21 @@ void SqliteDatabase::close() {
   cache.clear();
 }
 
-// The source fingerprint lives in its own table rather than metadata_t, so
-// databases converted before it existed need no schema migration: they just
-// don't have the table yet.
-bool SqliteDatabase::readSourceFingerprint(SourceFingerprint &fingerprint) {
-  sqlite3_stmt *statement = nullptr;
-  if (!database ||
-      sqlite3_prepare_v2(database.get(),
-                         "SELECT size, mtime, hash FROM dat_source_t LIMIT 1",
-                         -1, &statement, nullptr) != SQLITE_OK) {
-    sqlite3_finalize(statement);
-    return false;
-  }
-
-  const bool found = sqlite3_step(statement) == SQLITE_ROW;
-  if (found) {
-    fingerprint.size = static_cast<uint64_t>(sqlite3_column_int64(statement, 0));
-    fingerprint.modificationTime = sqlite3_column_int64(statement, 1);
-    fingerprint.hash = static_cast<uint64_t>(sqlite3_column_int64(statement, 2));
-  }
-  sqlite3_finalize(statement);
-  return found;
+bool SqliteDatabase::beginUserTransaction() {
+  return database && sqlite3_exec(database.get(), "BEGIN IMMEDIATE", nullptr,
+                                  nullptr, nullptr) == SQLITE_OK;
 }
 
-bool SqliteDatabase::writeSourceFingerprint(
-    const SourceFingerprint &fingerprint) {
-  if (!database) {
-    return false;
-  }
+bool SqliteDatabase::endUserTransaction() {
+  return database && sqlite3_exec(database.get(), "COMMIT", nullptr, nullptr,
+                                  nullptr) == SQLITE_OK;
+}
 
-  char sql[512];
-  snprintf(sql, sizeof(sql),
-           "BEGIN IMMEDIATE;"
-           "CREATE TABLE IF NOT EXISTS dat_source_t(size INTEGER NOT NULL, "
-           "mtime INTEGER NOT NULL, hash INTEGER NOT NULL);"
-           "DELETE FROM dat_source_t;"
-           "INSERT INTO dat_source_t(size, mtime, hash) VALUES(%lld, %lld, "
-           "%lld);"
-           "COMMIT;",
-           static_cast<long long>(fingerprint.size),
-           static_cast<long long>(fingerprint.modificationTime),
-           static_cast<long long>(fingerprint.hash));
-
-  if (sqlite3_exec(database.get(), sql, nullptr, nullptr, nullptr) !=
-      SQLITE_OK) {
-    // e.g. a read-only (query_only) connection; nothing to record now
-    sqlite3_exec(database.get(), "ROLLBACK;", nullptr, nullptr, nullptr);
-    return false;
-  }
-  return true;
+bool SqliteDatabase::abortUserTransaction() {
+  // records read inside the transaction may be cached; they're gone now
+  cache.clear();
+  return database && sqlite3_exec(database.get(), "ROLLBACK", nullptr, nullptr,
+                                  nullptr) == SQLITE_OK;
 }
 
 namespace {
@@ -685,61 +658,6 @@ bool SqliteDatabase::readIdentity(const std::filesystem::path &database,
   return found;
 }
 
-bool SqliteDatabase::writeIdentity(const std::filesystem::path &database,
-                                   const DatabaseIdentity &identity) {
-  ScopedConnection connection(database, SQLITE_OPEN_READWRITE);
-  if (connection.db == nullptr ||
-      sqlite3_exec(connection.db,
-                   "BEGIN IMMEDIATE;"
-                   "CREATE TABLE IF NOT EXISTS db_identity_t(id TEXT NOT NULL, "
-                   "source TEXT NOT NULL);"
-                   "DELETE FROM db_identity_t;",
-                   nullptr, nullptr, nullptr) != SQLITE_OK) {
-    if (connection.db != nullptr) {
-      sqlite3_exec(connection.db, "ROLLBACK;", nullptr, nullptr, nullptr);
-    }
-    return false;
-  }
-
-  sqlite3_stmt *statement = nullptr;
-  bool ok = sqlite3_prepare_v2(
-                connection.db,
-                "INSERT INTO db_identity_t(id, source) VALUES(?, ?)", -1,
-                &statement, nullptr) == SQLITE_OK &&
-            sqlite3_bind_text(statement, 1, identity.id.c_str(), -1,
-                              SQLITE_TRANSIENT) == SQLITE_OK &&
-            sqlite3_bind_text(statement, 2, identity.source.c_str(), -1,
-                              SQLITE_TRANSIENT) == SQLITE_OK &&
-            sqlite3_step(statement) == SQLITE_DONE;
-  sqlite3_finalize(statement);
-
-  ok = ok && sqlite3_exec(connection.db, "COMMIT;", nullptr, nullptr,
-                          nullptr) == SQLITE_OK;
-  if (!ok) {
-    sqlite3_exec(connection.db, "ROLLBACK;", nullptr, nullptr, nullptr);
-  }
-  return ok;
-}
-
-
-
-bool SqliteDatabase::beginUserTransaction() {
-  return database && sqlite3_exec(database.get(), "BEGIN IMMEDIATE", nullptr,
-                                  nullptr, nullptr) == SQLITE_OK;
-}
-
-bool SqliteDatabase::endUserTransaction() {
-  return database && sqlite3_exec(database.get(), "COMMIT", nullptr, nullptr,
-                                  nullptr) == SQLITE_OK;
-}
-
-bool SqliteDatabase::abortUserTransaction() {
-  // records read inside the transaction may be cached; they're gone now
-  cache.clear();
-  return database && sqlite3_exec(database.get(), "ROLLBACK", nullptr, nullptr,
-                                  nullptr) == SQLITE_OK;
-}
-
 bool SqliteDatabase::copyDatabase(const std::filesystem::path &from,
                                   const std::filesystem::path &to) {
   ScopedConnection source(from, SQLITE_OPEN_READONLY);
@@ -765,7 +683,7 @@ bool SqliteDatabase::copyDatabase(const std::filesystem::path &from,
   return sqlite3_backup_finish(backup) == SQLITE_OK && result == SQLITE_DONE;
 }
 
-// owner_t, like dat_source_t, is optional and needs no version change.
+// owner_t is optional and needs no version change.
 std::optional<OwnerInfo> SqliteDatabase::getOwner() {
   {
     SqlitePreparedStatement command(

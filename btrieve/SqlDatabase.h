@@ -26,19 +26,9 @@ class RecordLoader {
   virtual void onRecordsComplete() = 0;
 };
 
-// Identifies the Btrieve file a sql database was converted from, so a later
-// open can tell whether that file has been replaced since (restored from a
-// backup, reset by copying a blank file over it, upgraded, ...).
-struct SourceFingerprint {
-  uint64_t size = 0;
-  int64_t modificationTime = 0;
-  uint64_t hash = 0;  // FNV-1a over the whole file
-};
-
-// Who a database is: a unique id, also written in the marker file that stands
-// in for its Btrieve file, and the name of that file. A marker that turns up
-// under another name (renamed or copied by an application) is matched back to
-// its database by the id.
+// Who a database converted by this fork's 1.x builds is: a unique id, also
+// written in the marker file that stood in for its Btrieve file, and the name
+// of that file. Used once, to bring such a database into place.
 struct DatabaseIdentity {
   std::string id;
   std::string source;  // file name (no directory) of the Btrieve file
@@ -65,8 +55,6 @@ class SqlDatabase {
 
   virtual ~SqlDatabase() = default;
 
-  virtual const wchar_t *getFileExtension() = 0;
-
   // Opens a Btrieve database as a sql backed file.
   virtual BtrieveError open(const wchar_t *fileName,
                             OpenMode openMode = OpenMode::Normal) = 0;
@@ -78,37 +66,6 @@ class SqlDatabase {
 
   // Closes an opened database.
   virtual void close() = 0;
-
-  // Reads the fingerprint of the Btrieve file this database was converted
-  // from. Returns false if none was recorded (databases created by Create, or
-  // converted by an older version).
-  virtual bool readSourceFingerprint(SourceFingerprint &fingerprint) {
-    return false;
-  }
-
-  // Records the fingerprint of the Btrieve file this database holds the data
-  // of. Returns false if it couldn't be written (e.g. opened read-only).
-  virtual bool writeSourceFingerprint(const SourceFingerprint &fingerprint) {
-    return false;
-  }
-
-  // Identity of the database file at path, read or written on a short-lived
-  // connection of its own, so it works whatever mode the file is open in.
-  virtual bool readIdentity(const std::filesystem::path &database,
-                            DatabaseIdentity &identity) {
-    return false;
-  }
-  virtual bool writeIdentity(const std::filesystem::path &database,
-                             const DatabaseIdentity &identity) {
-    return false;
-  }
-
-  // Copies a consistent snapshot of one database file to another (which may
-  // be open elsewhere, including by this process).
-  virtual bool copyDatabase(const std::filesystem::path &from,
-                            const std::filesystem::path &to) {
-    return false;
-  }
 
   // The file's owner, if it has one.
   virtual std::optional<OwnerInfo> getOwner() = 0;
@@ -122,6 +79,20 @@ class SqlDatabase {
   virtual bool beginUserTransaction() { return false; }
   virtual bool endUserTransaction() { return false; }
   virtual bool abortUserTransaction() { return false; }
+
+  // The identity a 1.x marker-era database recorded, read on a short-lived
+  // connection of its own. False if it has none.
+  virtual bool readIdentity(const std::filesystem::path &database,
+                            DatabaseIdentity &identity) {
+    return false;
+  }
+
+  // Copies a consistent snapshot of one database file, including anything
+  // still in its write-ahead log, to another.
+  virtual bool copyDatabase(const std::filesystem::path &from,
+                            const std::filesystem::path &to) {
+    return false;
+  }
 
   virtual unsigned int getRecordLength() const { return recordLength; }
 

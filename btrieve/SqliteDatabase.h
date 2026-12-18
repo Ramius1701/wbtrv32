@@ -21,8 +21,6 @@ class SqliteDatabase : public SqlDatabase {
 
   virtual ~SqliteDatabase() { close(); }
 
-  virtual const wchar_t *getFileExtension() override { return _TEXT("db"); };
-
   virtual BtrieveError open(const wchar_t *fileName,
                             OpenMode openMode = OpenMode::Normal) override;
 
@@ -31,20 +29,6 @@ class SqliteDatabase : public SqlDatabase {
 
   virtual void close() override;
 
-  virtual bool readSourceFingerprint(SourceFingerprint &fingerprint) override;
-
-  virtual bool writeSourceFingerprint(
-      const SourceFingerprint &fingerprint) override;
-
-  virtual bool readIdentity(const std::filesystem::path &database,
-                            DatabaseIdentity &identity) override;
-
-  virtual bool writeIdentity(const std::filesystem::path &database,
-                             const DatabaseIdentity &identity) override;
-
-  virtual bool copyDatabase(const std::filesystem::path &from,
-                            const std::filesystem::path &to) override;
-
   virtual std::optional<OwnerInfo> getOwner() override;
 
   virtual void setOwner(const std::optional<OwnerInfo> &owner) override;
@@ -52,6 +36,12 @@ class SqliteDatabase : public SqlDatabase {
   virtual bool beginUserTransaction() override;
   virtual bool endUserTransaction() override;
   virtual bool abortUserTransaction() override;
+
+  virtual bool readIdentity(const std::filesystem::path &database,
+                            DatabaseIdentity &identity) override;
+
+  virtual bool copyDatabase(const std::filesystem::path &from,
+                            const std::filesystem::path &to) override;
 
   virtual BtrieveError stepFirst() override;
   virtual BtrieveError stepLast() override;

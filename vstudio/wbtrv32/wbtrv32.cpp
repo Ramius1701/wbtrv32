@@ -175,23 +175,6 @@ static void AddToOpenFiles(BtrieveCommand &command,
   memcpy(command.lpPositionBlock, &guid, sizeof(GUID));
 }
 
-// Whether .DATs are tracked: fingerprinted as the source of their .DB, and
-// written as placeholders by Create. WBTRV32_DAT_TRACKING=0 is set by the
-// parity shim, where stock Btrieve keeps writing the .DATs.
-static bool trackSourceFiles() {
-#ifdef WIN32
-  // the shim sets it with SetEnvironmentVariable, which the CRT's getenv
-  // copy of the environment may not see
-  wchar_t tracking[8];
-  return GetEnvironmentVariableW(L"WBTRV32_DAT_TRACKING", tracking,
-                                 ARRAYSIZE(tracking)) == 0 ||
-         wcscmp(tracking, L"0") != 0;
-#else
-  const char *tracking = getenv("WBTRV32_DAT_TRACKING");
-  return tracking == nullptr || strcmp(tracking, "0");
-#endif  // WIN32
-}
-
 // The directory set with Set Directory (17); empty for the process's own.
 static std::filesystem::path _btrieveDirectory;
 
@@ -295,33 +278,29 @@ static BtrieveError Open(BtrieveCommand &command) {
     return BtrieveError::Success;
   }
 
-  std::shared_ptr<BtrieveDriver> driver = std::make_shared<BtrieveDriver>(
-      std::make_unique<SqliteDatabase>(), trackSourceFiles());
-
-  // conversion problems, reconversions and backups are always worth a line,
-  // whether or not the open then succeeds
-  auto logNotices = [&]() {
-    for (const auto &notice : driver->getNotices()) {
-      WBTRV32_LOG(absl::LogSeverity::kWarning)
-          << logPrefix(command) << lpszFilename << ": " << notice;
-    }
-  };
+  std::shared_ptr<BtrieveDriver> driver =
+      std::make_shared<BtrieveDriver>(std::make_unique<SqliteDatabase>());
 
   // Every handle on the file shares this database, so it's opened writable
   // whatever this handle asked for; writes through a read-only handle are
   // refused in handle().
-  BtrieveError error;
-  try {
-    error = driver->open(
-        fullPathFileName,
-        openMode == OpenMode::ReadOnly ? OpenMode::Normal : openMode);
-  } catch (...) {
-    logNotices();
-    throw;
+  BtrieveError error = driver->open(
+      fullPathFileName,
+      openMode == OpenMode::ReadOnly ? OpenMode::Normal : openMode);
+  // logged whether or not the open then succeeds
+  if (const auto &upgrade = driver->getLastUpgrade()) {
+    WBTRV32_LOG(absl::LogSeverity::kWarning)
+        << logPrefix(command) << lpszFilename << " " << *upgrade;
   }
-  logNotices();
   if (error != BtrieveError::Success) {
     return error;
+  }
+
+  if (const auto &conversion = driver->getLastConversion()) {
+    wbtrv32::logConversion(
+        btrieve::toStdString(fullPathFileName),
+        btrieve::toStdString(conversion->backupPath.filename()),
+        conversion->recordCount, conversion->warning);
   }
 
   bool ownerRights;
@@ -1548,16 +1527,8 @@ static BtrieveError Create(BtrieveCommand &command) {
                     ARRAYSIZE(fullPathFileName));
   }
 
-  std::filesystem::path dbPath =
-      sqlPathFor(fullPathFileName, sql.getFileExtension());
-
-  // Key number -1 means fail if the file exists. As with stock Btrieve, that
-  // is decided by the .DAT (or its marker): a .db left without one belongs to
-  // a file that was deleted, and is kept as .db.bak below rather than reused.
-  // Otherwise a sysop deleting a file to reset it would halt a module that
-  // creates it without opening it first.
-  const bool datExists = !inMemory && FileExists(fullPathFileName);
-  if (command.keyNumber == -1 && datExists) {
+  // Key number -1 means fail if the file exists.
+  if (command.keyNumber == -1 && !inMemory && FileExists(fullPathFileName)) {
     return BtrieveError::FileAlreadyExists;
   }
 
@@ -1639,35 +1610,11 @@ static BtrieveError Create(BtrieveCommand &command) {
                            recordType, true, 0);
 
   if (!inMemory) {
-    const std::filesystem::path datPath(fullPathFileName);
-    if (command.keyNumber == -1 && FileExists(toWideString(dbPath).c_str())) {
-      std::string backup;
-      if (!backupDatabase(dbPath, backup)) {
-        return BtrieveError::FileAlreadyExists;  // in use: can't replace it
-      }
-      WBTRV32_LOG(absl::LogSeverity::kWarning)
-          << logPrefix(command) << lpszFileName
-          << ": its file was missing, so it was created afresh; the old data "
-             "was kept as "
-          << backup;
-    }
-
-    {
-      // finish the creation transaction so the identity below can be written
-      auto recordLoader = sql.create(toWideString(dbPath).c_str(), database);
-      recordLoader->onRecordsComplete();
-    }
+    std::unique_ptr<RecordLoader> recordLoader =
+        sql.create(fullPathFileName, database);
+    recordLoader->onRecordsComplete();
+    recordLoader.reset();
     sql.close();
-
-    // Real Btrieve leaves the named file on disk, and callers check for it
-    // with ordinary file APIs ("create it unless it already exists"), so put
-    // a marker for the new database under that name. Under the parity shim
-    // stock Btrieve writes the real file instead.
-    if (trackSourceFiles() && datPath != dbPath) {
-      const std::string id = BtrieveDriver::newDatabaseId();
-      sql.writeIdentity(dbPath, {id, datPath.filename().string()});
-      BtrieveDriver::writeMarker(datPath, dbPath, id);
-    }
     return BtrieveError::Success;
   }
 

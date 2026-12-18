@@ -2836,8 +2836,11 @@ TEST_F(wbtrv32Test, CreateSingleKey) {
             btrieve::BtrieveError::Success);
 
   path = mbbsEmuDb;
-  path /= "test.db";
+  path /= "test.dat";
   ASSERT_TRUE(FileExists(toWideString(path).c_str()));
+  EXPECT_FALSE(
+      FileExists(toWideString(std::filesystem::path(mbbsEmuDb) / "test.db")
+                     .c_str()));
 
   btrieve::BtrieveDriver driver(std::make_unique<btrieve::SqliteDatabase>());
   ASSERT_EQ(driver.open(toWideString(path).c_str()),
@@ -3069,8 +3072,12 @@ TEST_F(wbtrv32Test, FilesDifferingOnlyInExtensionHaveTheirOwnData) {
                       const_cast<char *>(name->c_str()), -1, 0),
               btrieve::BtrieveError::Success);
   }
-  EXPECT_TRUE(std::filesystem::exists(folder / "SAME.db"));
-  EXPECT_TRUE(std::filesystem::exists(folder / "SAME.MST.db"));
+  EXPECT_TRUE(std::filesystem::exists(folder / "SAME.DAT"));
+  EXPECT_TRUE(std::filesystem::exists(folder / "SAME.MST"));
+  EXPECT_TRUE(std::filesystem::exists(folder / "SAME.DAT.btrieve"));
+  EXPECT_TRUE(std::filesystem::exists(folder / "SAME.MST.btrieve"));
+  EXPECT_FALSE(std::filesystem::exists(folder / "SAME.db"));
+  EXPECT_FALSE(std::filesystem::exists(folder / "SAME.MST.db"));
 
   // deleting from the master leaves the .DAT's records alone
   RECORD record;
@@ -3577,7 +3584,7 @@ TEST_F(wbtrv32Test, CreateInMemory) {
             btrieve::BtrieveError::Success);
 
   path = mbbsEmuDb;
-  path /= "test.db";
+  path /= "test.dat";
   ASSERT_FALSE(FileExists(toWideString(path).c_str()));
 
   ASSERT_EQ(btrcall(btrieve::OperationCode::Close, posBlock, nullptr, nullptr,
@@ -3628,7 +3635,7 @@ TEST_F(wbtrv32Test, CreateSingleKeyWithAcs) {
             btrieve::BtrieveError::Success);
 
   path = mbbsEmuDb;
-  path /= "test.db";
+  path /= "test.dat";
   ASSERT_TRUE(FileExists(toWideString(path).c_str()));
 
   btrieve::BtrieveDriver driver(std::make_unique<btrieve::SqliteDatabase>());
@@ -3727,7 +3734,7 @@ TEST_F(wbtrv32Test, CreateMultipleKeysWithAcs) {
             btrieve::BtrieveError::Success);
 
   path = mbbsEmuDb;
-  path /= "test.db";
+  path /= "test.dat";
   ASSERT_TRUE(FileExists(toWideString(path).c_str()));
 
   btrieve::BtrieveDriver driver(std::make_unique<btrieve::SqliteDatabase>());
@@ -4185,8 +4192,6 @@ TEST_F(wbtrv32Test, UpgradeIndexesEmptyStringKeys) {
 
   std::filesystem::path path(tempPath->getTempPath());
   path /= L"alias.dat";
-  std::filesystem::path dbPath(path);
-  dbPath.replace_extension(L".db");
   DWORD length = reinterpret_cast<unsigned char *>(lpKeySpec + 1) - buffer;
   ASSERT_EQ(btrcall(btrieve::OperationCode::Create, posBlock, buffer, &length,
                     const_cast<char *>(toStdString(path).c_str()), -1, 0),
@@ -4210,7 +4215,7 @@ TEST_F(wbtrv32Test, UpgradeIndexesEmptyStringKeys) {
 
   {
     sqlite3 *db;
-    ASSERT_EQ(sqlite3_open_v2(toStdString(dbPath).c_str(), &db,
+    ASSERT_EQ(sqlite3_open_v2(toStdString(path).c_str(), &db,
                               SQLITE_OPEN_READWRITE, nullptr),
               SQLITE_OK);
     ASSERT_EQ(sqlite3_exec(db,
@@ -4560,10 +4565,8 @@ TEST_F(wbtrv32TransactionTest, StopAbortsTransaction) {
             btrieve::BtrieveError::TransactionNotActive);
 }
 
-// Modules decide whether a Btrieve file exists by looking for its .DAT
-// (SysOpMUD SNSFRONT.C: GetFileAttributesA, then dfaCreateSpec with
-// overwrite FALSE, i.e. Create key -1). Create therefore leaves a marker
-// under the file's name.
+// Create writes the SQLite database directly at the requested .DAT path (no
+// separate .db file).
 class wbtrv32CreateTest : public wbtrv32Test {
  protected:
   std::filesystem::path datPath() {
@@ -4621,39 +4624,27 @@ class wbtrv32CreateTest : public wbtrv32Test {
               btrieve::BtrieveError::Success);
     return reinterpret_cast<wbtrv32::LPFILESPEC>(buffer)->recordCount;
   }
-
-  // the database moved aside as .db.bak, if any
-  std::vector<std::filesystem::path> retired() {
-    std::vector<std::filesystem::path> ret;
-    std::filesystem::path backup = dbPath();
-    backup += ".bak";
-    if (std::filesystem::exists(backup)) {
-      ret.push_back(backup);
-    }
-    return ret;
-  }
 };
 
-TEST_F(wbtrv32CreateTest, CreateLeavesDatSoTheFileExists) {
+TEST_F(wbtrv32CreateTest, CreateWritesDatDirectlyWithoutDbExtension) {
   ASSERT_EQ(create(-1), btrieve::BtrieveError::Success);
   EXPECT_TRUE(std::filesystem::exists(datPath()));
-  EXPECT_TRUE(std::filesystem::exists(dbPath()));
+  EXPECT_FALSE(std::filesystem::exists(dbPath()));
 
   ASSERT_EQ(open(), btrieve::BtrieveError::Success);
   ASSERT_EQ(insert("realm 0"), btrieve::BtrieveError::Success);
   ASSERT_EQ(close(), btrieve::BtrieveError::Success);
 
-  // the module's next start: the .DAT is there, so it just opens the file
+  // the module's next start: the .DAT is there, so Create(-1) fails and the
+  // existing data stays intact
   EXPECT_EQ(create(-1), btrieve::BtrieveError::FileAlreadyExists);
   ASSERT_EQ(open(), btrieve::BtrieveError::Success);
   EXPECT_EQ(recordCount(), 1u);
-  EXPECT_TRUE(retired().empty());
 }
 
-// A .db whose file is gone (the sysop deleted it to reset it) is a deleted
-// file to Create key -1, as it would be to stock Btrieve; the old data is
-// kept as .db.bak.
-TEST_F(wbtrv32CreateTest, CreateWithoutDatMovesOldDbAside) {
+// Removing the .DAT removes the database, so Create(-1) creates a fresh empty
+// one.
+TEST_F(wbtrv32CreateTest, CreateAfterDeletingDatCreatesFreshDatabase) {
   ASSERT_EQ(create(-1), btrieve::BtrieveError::Success);
   ASSERT_EQ(open(), btrieve::BtrieveError::Success);
   ASSERT_EQ(insert("realm 0"), btrieve::BtrieveError::Success);
@@ -4662,89 +4653,31 @@ TEST_F(wbtrv32CreateTest, CreateWithoutDatMovesOldDbAside) {
 
   ASSERT_EQ(create(-1), btrieve::BtrieveError::Success);
   EXPECT_TRUE(std::filesystem::exists(datPath()));
+  EXPECT_FALSE(std::filesystem::exists(dbPath()));
   ASSERT_EQ(open(), btrieve::BtrieveError::Success);
   EXPECT_EQ(recordCount(), 0u);
   ASSERT_EQ(close(), btrieve::BtrieveError::Success);
-
-  auto old = retired();
-  ASSERT_EQ(old.size(), 1u);
-  // a database named directly opens as itself
-  std::filesystem::path kept = old[0].parent_path() / L"kept.db";
-  std::filesystem::rename(old[0], kept);
-  BtrieveDriver driver(std::make_unique<SqliteDatabase>());
-  ASSERT_EQ(driver.open(toWideString(kept).c_str()),
-            btrieve::BtrieveError::Success);
-  EXPECT_EQ(driver.getRecordCount(), 1u);
 }
 
-TEST_F(wbtrv32Test, CreateLeavesNamedFileOnDisk) {
-  unsigned char buffer[1024];
-  auto tempDir = tempPath->getTempPath();
-  std::filesystem::path datPath(tempDir);
-  datPath /= L"created.dat";
-  std::filesystem::path dbPath(tempDir);
-  dbPath /= L"created.db";
+// Create with overwrite (keyNumber 0) replaces an existing file directly with
+// a new empty SQLite database.
+TEST_F(wbtrv32CreateTest, CreateOverwriteReplacesExistingDat) {
+  auto dat = tempPath->copyToTempPath("assets/MBBSEMU.DAT");
+  std::filesystem::rename(dat, datPath());
 
-  memset(buffer, 0, sizeof(buffer));
+  ASSERT_EQ(create(0), btrieve::BtrieveError::Success);
+  EXPECT_TRUE(std::filesystem::exists(datPath()));
+  EXPECT_FALSE(std::filesystem::exists(dbPath()));
+  EXPECT_FALSE(std::filesystem::exists(btrieve::backupPathFor(datPath())));
+  ASSERT_EQ(open(), btrieve::BtrieveError::Success);
+  EXPECT_EQ(recordCount(), 0u);
+  ASSERT_EQ(insert("realm 0"), btrieve::BtrieveError::Success);
+  ASSERT_EQ(close(), btrieve::BtrieveError::Success);
 
-  wbtrv32::LPFILESPEC lpFileSpec =
-      reinterpret_cast<wbtrv32::LPFILESPEC>(buffer);
-  lpFileSpec->pageSize = 4096;
-  lpFileSpec->numberOfKeys = 1;
-  lpFileSpec->logicalFixedRecordLength = 128;
-  lpFileSpec->fileVersion = 0x60;
-  lpFileSpec->physicalPageSize = 4096 / 512;
-  lpFileSpec->fileFlags = 0;
-
-  wbtrv32::LPKEYSPEC lpKeySpec =
-      reinterpret_cast<wbtrv32::LPKEYSPEC>(lpFileSpec + 1);
-  lpKeySpec->position = 1;
-  lpKeySpec->length = 4;
-  lpKeySpec->attributes = UseExtendedDataType;
-  lpKeySpec->extendedDataType = btrieve::KeyDataType::Integer;
-
-  const std::string fileName = toStdString(datPath);
-  const DWORD specLength =
-      static_cast<DWORD>(reinterpret_cast<unsigned char*>(lpKeySpec + 1) -
-                         buffer);
-
-  // create unless it already exists (key number -1)
-  DWORD dwDataBufferLength = specLength;
-  ASSERT_EQ(btrcall(btrieve::OperationCode::Create, nullptr, buffer,
-                    &dwDataBufferLength,
-                    const_cast<LPVOID>(
-                        reinterpret_cast<LPCVOID>(fileName.c_str())),
-                    static_cast<BYTE>(fileName.size() + 1), -1),
-            btrieve::BtrieveError::Success);
-
-  // the name the caller created exists on disk, as with real Btrieve, so a
-  // caller checking for it with ordinary file APIs finds it
-  ASSERT_TRUE(FileExists(datPath.c_str()));
-  ASSERT_TRUE(FileExists(dbPath.c_str()));
-
-  dwDataBufferLength = specLength;
-  ASSERT_EQ(btrcall(btrieve::OperationCode::Create, nullptr, buffer,
-                    &dwDataBufferLength,
-                    const_cast<LPVOID>(
-                        reinterpret_cast<LPCVOID>(fileName.c_str())),
-                    static_cast<BYTE>(fileName.size() + 1), -1),
-            btrieve::BtrieveError::FileAlreadyExists);
-
-  // even if the empty placeholder ends up newer than the .db (copied,
-  // touched), opening must use the .db rather than "reconvert" the
-  // placeholder and lose the data
-  std::filesystem::last_write_time(
-      datPath, std::filesystem::last_write_time(dbPath) + std::chrono::hours(1));
-
-  ASSERT_EQ(btrcall(btrieve::OperationCode::Open, posBlock, nullptr, nullptr,
-                    const_cast<LPVOID>(
-                        reinterpret_cast<LPCVOID>(fileName.c_str())),
-                    -1, 0),
-            btrieve::BtrieveError::Success);
-  ASSERT_TRUE(FileExists(dbPath.c_str()));
-  ASSERT_EQ(btrcall(btrieve::OperationCode::Close, posBlock, nullptr, nullptr,
-                    nullptr, 0, 0),
-            btrieve::BtrieveError::Success);
+  // Overwriting an existing SQLite .DAT also produces a clean empty database.
+  ASSERT_EQ(create(0), btrieve::BtrieveError::Success);
+  ASSERT_EQ(open(), btrieve::BtrieveError::Success);
+  EXPECT_EQ(recordCount(), 0u);
 }
 
 // Worldgroup's crash recovery (and compaction utilities generally): create
